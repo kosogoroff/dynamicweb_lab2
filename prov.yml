@@ -1,0 +1,252 @@
+- name: Bare-metal stack (nginx + mysql + wordpress + django + node)
+  hosts: DynamicWeb
+  become: yes
+  gather_facts: true
+
+  vars:
+    wp_dir: /var/www/wordpress
+    django_dir: /opt/django
+    node_dir: /opt/node
+    project_dir: /home/vagrant/project
+
+  tasks:
+  # ---------- Базовые пакеты ----------
+  - name: Install base packages
+    apt:
+      name:
+        - nginx
+        - mysql-server
+        - python3-venv
+        - python3-pip
+        - python3-pymysql          # для модулей community.mysql
+        - software-properties-common
+        - curl
+        - unzip
+      state: present
+      update_cache: yes
+
+  - name: Add ondrej PHP PPA (PHP 7.4 для WordPress 5.1.1)
+    apt_repository:
+      repo: ppa:ondrej/php
+      state: present
+      update_cache: yes
+
+  - name: Install PHP 7.4 FPM and extensions
+    apt:
+      name:
+        - php7.4-fpm
+        - php7.4-mysql
+        - php7.4-curl
+        - php7.4-gd
+        - php7.4-mbstring
+        - php7.4-xml
+        - php7.4-zip
+      state: present
+
+  - name: Install Node.js 16 from NodeSource
+    shell: curl -fsSL https://deb.nodesource.com/setup_16.x | bash -
+    args:
+      creates: /etc/apt/sources.list.d/nodesource.list
+
+  - name: Install nodejs
+    apt:
+      name: nodejs
+      state: present
+
+  # ---------- MySQL ----------
+  - name: Create wordpress database
+    community.mysql.mysql_db:
+      name: wordpress
+      state: present
+      login_unix_socket: /var/run/mysqld/mysqld.sock
+
+  - name: Create wordpress db user
+    community.mysql.mysql_user:
+      name: wpuser
+      password: dbpassword
+      priv: 'wordpress.*:ALL'
+      state: present
+      login_unix_socket: /var/run/mysqld/mysqld.sock
+
+  # ---------- WordPress ----------
+  - name: Download WordPress 5.1.1
+    get_url:
+      url: https://wordpress.org/wordpress-5.1.1.tar.gz
+      dest: /tmp/wordpress-5.1.1.tar.gz
+
+  - name: Unpack WordPress
+    unarchive:
+      src: /tmp/wordpress-5.1.1.tar.gz
+      dest: /var/www/
+      remote_src: yes
+      creates: "{{ wp_dir }}/wp-settings.php"
+
+  - name: Make wp-config.php from sample
+    copy:
+      src: "{{ wp_dir }}/wp-config-sample.php"
+      dest: "{{ wp_dir }}/wp-config.php"
+      remote_src: yes
+      force: no
+
+  - name: Configure WordPress DB settings
+    lineinfile:
+      path: "{{ wp_dir }}/wp-config.php"
+      regexp: "^define\\(\\s*'{{ item.key }}'"
+      line: "define('{{ item.key }}', '{{ item.value }}');"
+    loop:
+      - { key: DB_NAME,     value: wordpress }
+      - { key: DB_USER,     value: wpuser }
+      - { key: DB_PASSWORD, value: dbpassword }
+      - { key: DB_HOST,     value: localhost }
+
+  - name: Set WordPress ownership
+    file:
+      path: "{{ wp_dir }}"
+      owner: www-data
+      group: www-data
+      recurse: yes
+
+  # ---------- Django ----------
+  - name: Copy django app
+    copy:
+      src: project/python/
+      dest: "{{ django_dir }}/"
+
+  - name: Create venv and install requirements
+    shell: |
+      python3 -m venv venv
+      ./venv/bin/pip install -r requirements.txt
+    args:
+      chdir: "{{ django_dir }}"
+      creates: "{{ django_dir }}/venv"
+
+  - name: Copy project
+    copy:
+      src: project
+      dest: /home/vagrant
+
+  - name: Copy .env file
+    copy:
+      src: project/.env
+      dest: "{{ project_dir }}/.env"
+      mode: 0600
+
+  - name: Run django migrations
+    shell: "set -a && . {{ project_dir }}/.env && set +a && ./venv/bin/python manage.py migrate --noinput"
+    args:
+      chdir: "{{ django_dir }}"
+
+  - name: Fix django app ownership      # иначе db.sqlite3 будет принадлежать root, а gunicorn работает от vagrant
+    file:
+      path: "{{ django_dir }}"
+      owner: vagrant
+      group: vagrant
+      recurse: yes
+
+  - name: Create gunicorn systemd unit
+    copy:
+      dest: /etc/systemd/system/gunicorn.service
+      content: |
+        [Unit]
+        Description=Django via gunicorn
+        After=network.target mysql.service
+
+        [Service]
+        User=vagrant
+        WorkingDirectory={{ django_dir }}
+        EnvironmentFile={{ project_dir }}/.env
+        ExecStart={{ django_dir }}/venv/bin/gunicorn --workers=2 --bind=127.0.0.1:8000 mysite.wsgi:application
+        Restart=always
+
+        [Install]
+        WantedBy=multi-user.target
+
+  # ---------- Node ----------
+  - name: Copy node app
+    copy:
+      src: project/node/
+      dest: "{{ node_dir }}/"
+
+  - name: Create node systemd unit
+    copy:
+      dest: /etc/systemd/system/nodeapp.service
+      content: |
+        [Unit]
+        Description=Node.js test server
+        After=network.target
+
+        [Service]
+        User=vagrant
+        WorkingDirectory={{ node_dir }}
+        ExecStart=/usr/bin/node test.js
+        Restart=always
+
+        [Install]
+        WantedBy=multi-user.target
+
+  # ---------- nginx ----------
+  - name: Deploy nginx config
+    copy:
+      dest: /etc/nginx/conf.d/apps.conf
+      content: |
+        server {
+            listen 8083;
+            listen [::]:8083;
+            server_name localhost;
+            index index.php index.html index.htm;
+            root {{ wp_dir }};
+
+            location / {
+                try_files $uri $uri/ /index.php$is_args$args;
+            }
+
+            location ~ \.php$ {
+                try_files $uri =404;
+                fastcgi_split_path_info ^(.+\.php)(/.+)$;
+                fastcgi_pass unix:/run/php/php7.4-fpm.sock;
+                fastcgi_index index.php;
+                include fastcgi_params;
+                fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+                fastcgi_param PATH_INFO $fastcgi_path_info;
+            }
+        }
+
+        server {
+            listen 8081;
+            listen [::]:8081;
+            server_name localhost;
+            location / {
+                proxy_pass http://127.0.0.1:8000;
+                proxy_http_version 1.1;
+                proxy_set_header Host localhost;   # DEBUG=True и пустой ALLOWED_HOSTS: $host с IP хоста дал бы DisallowedHost
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            }
+        }
+
+        server {
+            listen 8082;
+            listen [::]:8082;
+            server_name localhost;
+            location / {
+                proxy_pass http://127.0.0.1:3000;
+                proxy_http_version 1.1;
+                proxy_set_header Host $host;
+                proxy_set_header X-Real-IP $remote_addr;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            }
+        }
+
+  # ---------- Запуск ----------
+  - name: Enable and start services
+    systemd:
+      name: "{{ item }}"
+      state: restarted
+      enabled: yes
+      daemon_reload: yes
+    loop:
+      - mysql
+      - php7.4-fpm
+      - gunicorn
+      - nodeapp
+      - nginx
