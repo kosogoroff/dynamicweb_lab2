@@ -1,4 +1,4 @@
-BOX_NAME = ENV['VAGRANT_BOX'] || 'bento/ubuntu-20.04'
+BOX_NAME = ENV['VAGRANT_BOX'] || 'bento/ubuntu-22.04'
 
 Vagrant.configure(2) do |config|
 
